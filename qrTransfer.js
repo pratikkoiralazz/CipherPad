@@ -80,6 +80,23 @@
     return String(title || 'CipherPad item');
   }
 
+  function canvasToBlob(canvas, mimeType) {
+    return new Promise((resolve, reject) => {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob(resolve, mimeType, 0.4);
+        return;
+      }
+
+      try {
+        fetch(canvas.toDataURL(mimeType, 0.4))
+          .then((response) => response.blob())
+          .then(resolve, reject);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
   async function compressPhoto(photo, key, salt) {
     const image = new Image();
     image.src = photo.dataUrl;
@@ -107,15 +124,19 @@
       if (!context) throw new Error('Canvas is unavailable for photo compression');
       context.drawImage(image, 0, 0, width, height);
 
-      const dataUrl = canvas.toDataURL('image/webp', 0.4);
-      if (!dataUrl.startsWith('data:image/webp,')) {
-        throw new Error('This browser cannot encode WebP photos for QR transfer');
+      let blob = await canvasToBlob(canvas, 'image/webp').catch(() => null);
+      if (!blob || blob.type.toLowerCase() !== 'image/webp') {
+        blob = await canvasToBlob(canvas, 'image/jpeg').catch(() => null);
       }
-      const blob = await (await fetch(dataUrl)).blob();
+      if (!blob || !['image/webp', 'image/jpeg'].includes(blob.type.toLowerCase())) {
+        throw new Error('This browser could not encode the photo as WebP or JPEG');
+      }
+      const mimeType = blob.type.toLowerCase();
+      const dataUrl = `data:${mimeType};base64,${bytesToBase64(new Uint8Array(await blob.arrayBuffer()))}`;
       const transferItem = Object.assign({}, photo, {
         dataUrl,
         thumbUrl: '',
-        mimeType: 'image/webp',
+        mimeType,
         size: blob.size
       });
       const encrypted = await deps.crypto.encryptObject(key, transferItem);
