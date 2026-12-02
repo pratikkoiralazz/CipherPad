@@ -203,6 +203,15 @@
         });
       },
 
+      async getItem(id) {
+        return new Promise((resolve, reject) => {
+          const tx = this.db.transaction('items', 'readonly');
+          const req = tx.objectStore('items').get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+      },
+
       async deleteItem(id) {
         return new Promise((resolve, reject) => {
           const tx = this.db.transaction('items', 'readwrite');
@@ -254,9 +263,13 @@
       passwords: [],
       cards: [],
       photos: [],
+      trash: [],
+      photoAlbums: ['Personal', 'Documents & IDs', 'Receipts', 'PDFs'],
+      photoThumbnailsRevealed: false,
 
       editingNotePinned: false,
       activeLightboxPhotoId: null,
+      activePhotoObjectUrl: null,
       lightboxZoomed: false,
 
       pendingRecoveryKey: null,
@@ -269,6 +282,7 @@
       clipboardAutoClear: true,
       clipboardClearTimer: null
     };
+    const PHOTO_ALBUMS_RECORD_ID = '__cipherpad_photo_albums__';
 
     // UI Helpers (Toasts, Confirm Dialog, Clipboard Auto-Clear, Formatters)
     function showToast(message, type = 'info') {
@@ -438,7 +452,7 @@
         State.authMeta = authMeta;
         State.cryptoKey = key;
         await loadAndDecryptAllVaultData();
-        enterUnlockedApp();
+        await enterUnlockedApp();
         showToast('Unlocked with biometrics', 'success');
       } catch (err) {
         showToast('Biometric verification failed — use PIN', 'error');
@@ -616,7 +630,7 @@
 
       const confirmed = await customConfirm({
         title: 'Change Master PIN / Passphrase?',
-        message: 'All notes, passwords, cards, and files will be re-encrypted with your new credentials. Your existing Recovery Key remains valid.',
+        message: 'All notes, passwords, cards, files, and photo album metadata will be re-encrypted with your new credentials. Your existing Recovery Key remains valid.',
         confirmText: 'Update & Re-Encrypt',
         danger: false
       });
@@ -627,21 +641,11 @@
         const newVerifier = await VaultCrypto.hashSecret(trimmed, oldAuth.salt);
         const newKey = await VaultCrypto.deriveKey(trimmed, oldAuth.salt, true);
 
-        for (const note of State.notes) {
-          const payload = await VaultCrypto.encryptObject(newKey, note);
-          await VaultDB.putItem({ id: note.id, type: 'note', updatedAt: note.updatedAt, payload });
-        }
-        for (const pw of State.passwords) {
-          const payload = await VaultCrypto.encryptObject(newKey, pw);
-          await VaultDB.putItem({ id: pw.id, type: 'password', updatedAt: pw.updatedAt, payload });
-        }
-        for (const card of State.cards) {
-          const payload = await VaultCrypto.encryptObject(newKey, card);
-          await VaultDB.putItem({ id: card.id, type: 'card', updatedAt: card.updatedAt, payload });
-        }
-        for (const photo of State.photos) {
-          const payload = await VaultCrypto.encryptObject(newKey, photo);
-          await VaultDB.putItem({ id: photo.id, type: 'photo', updatedAt: photo.createdAt, payload });
+        const records = await VaultDB.getAllEncryptedItems();
+        for (const record of records) {
+          const value = await VaultCrypto.decryptObject(State.cryptoKey, record.payload);
+          const payload = await VaultCrypto.encryptObject(newKey, value);
+          await VaultDB.putItem(Object.assign({}, record, { payload }));
         }
 
         oldAuth.verifier = newVerifier;
@@ -702,13 +706,19 @@
       modal.classList.add('flex');
     }
 
-    function closeRecoverySetupModal() {
+    async function closeRecoverySetupModal() {
       const modal = document.getElementById('recovery-setup-modal');
       modal.classList.add('hidden');
       modal.classList.remove('flex');
       const isRotation = document.getElementById('setup-continue-vault-btn').dataset.isRotation === 'true';
       State.pendingRecoveryKey = null;
-      if (!isRotation) enterUnlockedApp();
+      if (!isRotation) {
+        try {
+          await enterUnlockedApp();
+        } catch (error) {
+          showToast(error.message || 'Could not open the vault', 'error');
+        }
+      }
     }
 
     async function verifyRecoveryKeyAgainstMeta(candidateKey) {
@@ -759,32 +769,92 @@
         State.authMeta = authMeta;
         State.cryptoKey = key;
         await loadAndDecryptAllVaultData();
-        enterUnlockedApp();
+        await enterUnlockedApp();
       } catch (err) {
         console.error(err);
         showToast('Failed to unlock vault', 'error');
       }
     }
 
+    async function savePhotoAlbums() {
+      const payload = await VaultCrypto.encryptObject(State.cryptoKey, State.photoAlbums);
+      await VaultDB.putItem({
+        id: PHOTO_ALBUMS_RECORD_ID,
+        type: 'photoAlbums',
+        updatedAt: Date.now(),
+        payload
+      });
+    }
+
+    async function setPhotoAlbums(albums) {
+      const previous = State.photoAlbums;
+      State.photoAlbums = albums;
+      try {
+        await savePhotoAlbums();
+      } catch (error) {
+        State.photoAlbums = previous;
+        throw error;
+      }
+    }
+
+    async function loadPhotoAlbums() {
+      const record = await VaultDB.getItem(PHOTO_ALBUMS_RECORD_ID);
+      if (!record) {
+        const legacyAlbums = localStorage.getItem('cipherpad-photo-albums-v1');
+        let albums = PhotoAlbumManager.defaults.slice();
+        if (legacyAlbums) {
+          try {
+            albums = PhotoAlbumManager.load(JSON.parse(legacyAlbums));
+          } catch (error) {
+            throw new Error(`Could not migrate photo albums: ${error.message}`);
+          }
+        }
+        State.photoAlbums = albums;
+        await savePhotoAlbums();
+        if (legacyAlbums) localStorage.removeItem('cipherpad-photo-albums-v1');
+        return;
+      }
+      if (record.type !== 'photoAlbums') throw new Error('Photo album vault record is invalid');
+      State.photoAlbums = PhotoAlbumManager.load(
+        await VaultCrypto.decryptObject(State.cryptoKey, record.payload)
+      );
+    }
+
     async function loadAndDecryptAllVaultData() {
       const records = await VaultDB.getAllEncryptedItems();
-      const notes = [], passwords = [], cards = [], photos = [];
+      const notes = [], passwords = [], cards = [], photos = [], trash = [];
       for (const rec of records) {
+        if (rec.type === 'photoAlbums') continue;
         try {
           const plain = await VaultCrypto.decryptObject(State.cryptoKey, rec.payload);
+          if (TrashManager.isTrashable(rec.type) && Number.isFinite(plain.deletedAt)) {
+            if (TrashManager.isExpired(plain.deletedAt)) {
+              await VaultDB.deleteItem(rec.id);
+            } else {
+              if (rec.type === 'photo') delete plain.dataUrl;
+              trash.push({ id: rec.id, type: rec.type, value: plain });
+            }
+            continue;
+          }
           if (rec.type === 'note') notes.push(plain);
           else if (rec.type === 'password') passwords.push(plain);
           else if (rec.type === 'card') cards.push(plain);
-          else if (rec.type === 'photo') photos.push(plain);
+          else if (rec.type === 'photo') {
+            const photoSummary = Object.assign({}, plain);
+            delete photoSummary.dataUrl;
+            photos.push(photoSummary);
+          }
         } catch (_) {}
       }
       State.notes = notes;
       State.passwords = passwords;
       State.cards = cards;
       State.photos = photos;
+      State.trash = trash;
     }
 
-    function enterUnlockedApp() {
+    async function enterUnlockedApp() {
+      await loadPhotoAlbums();
       State.pinBuffer = '';
       State.setupFirstPin = '';
       document.getElementById('passphrase-input').value = '';
@@ -808,7 +878,10 @@
       State.passwords = [];
       State.cards = [];
       State.photos = [];
+      State.trash = [];
+      State.photoAlbums = PhotoAlbumManager.defaults.slice();
       State.selectedPhotoIds.clear();
+      State.photoThumbnailsRevealed = false;
       if (State.totpTicker) clearInterval(State.totpTicker);
 
       closeNoteModal();
@@ -817,6 +890,9 @@
       closeLightbox();
       closeSettingsModal();
       closeHardenedResetModal();
+      closeAlbumManager();
+      QrTransfer.stopSend();
+      QrTransfer.closeReceive();
 
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('lock-screen').classList.remove('hidden');
@@ -857,6 +933,7 @@
       document.getElementById('view-passwords').classList.toggle('hidden', tabName !== 'passwords');
       document.getElementById('view-cards').classList.toggle('hidden', tabName !== 'cards');
       document.getElementById('view-photos').classList.toggle('hidden', tabName !== 'photos');
+      document.getElementById('view-trash').classList.toggle('hidden', tabName !== 'trash');
 
       const headerTitle = document.getElementById('header-section-title');
       const addLabel = document.getElementById('primary-add-label');
@@ -877,7 +954,13 @@
         headerTitle.textContent = 'Private Files';
         addLabel.textContent = 'Upload';
         renderPhotos();
+      } else if (tabName === 'trash') {
+        headerTitle.textContent = 'Trash';
+        addLabel.textContent = '';
+        document.getElementById('primary-add-btn').classList.add('hidden');
+        renderTrash();
       }
+      if (tabName !== 'trash') document.getElementById('primary-add-btn').classList.remove('hidden');
     }
 
     function updateSectionCounts() {
@@ -885,6 +968,122 @@
       document.getElementById('count-passwords-desktop').textContent = State.passwords.length;
       document.getElementById('count-cards-desktop').textContent = State.cards.length;
       document.getElementById('count-photos-desktop').textContent = State.photos.length;
+      document.getElementById('count-trash-desktop').textContent = State.trash.length;
+    }
+
+    async function softDeleteVaultItem(type, id) {
+      const record = await VaultDB.getItem(id);
+      if (!record || record.type !== type) throw new Error('Vault item no longer exists');
+      const value = await VaultCrypto.decryptObject(State.cryptoKey, record.payload);
+      const deleted = await TrashManager.softDelete({ id, type, value }, State.cryptoKey, VaultCrypto, VaultDB);
+      const listName = type === 'note' ? 'notes' : type === 'password' ? 'passwords' : 'photos';
+      State[listName] = State[listName].filter((item) => item.id !== id);
+      if (type === 'photo') State.selectedPhotoIds.delete(id);
+      const trashValue = Object.assign({}, deleted);
+      if (type === 'photo') delete trashValue.dataUrl;
+      State.trash.unshift({ id, type, value: trashValue });
+      if (State.activeTab === 'trash') renderTrash();
+      updateSectionCounts();
+    }
+
+    async function restoreTrashItem(id) {
+      const entry = State.trash.find((item) => item.id === id);
+      if (!entry) return;
+      try {
+        const record = await VaultDB.getItem(id);
+        if (!record) throw new Error('Trash item no longer exists');
+        const fullEntry = Object.assign({}, entry, {
+          value: await VaultCrypto.decryptObject(State.cryptoKey, record.payload)
+        });
+        const value = await TrashManager.restore(fullEntry, State.cryptoKey, VaultCrypto, VaultDB);
+        State.trash = State.trash.filter((item) => item.id !== id);
+        if (entry.type === 'note') State.notes.unshift(value);
+        else if (entry.type === 'password') State.passwords.unshift(value);
+        else if (entry.type === 'photo') {
+          const summary = Object.assign({}, value);
+          delete summary.dataUrl;
+          State.photos.unshift(summary);
+        }
+        updateSectionCounts();
+        renderTrash();
+        showToast('Item restored to your vault', 'success');
+      } catch (error) {
+        showToast(error.message || 'Could not restore item', 'error');
+      }
+    }
+
+    async function deleteTrashItemForever(id) {
+      const entry = State.trash.find((item) => item.id === id);
+      if (!entry) return;
+      const confirmed = await customConfirm({
+        title: 'Delete Forever?',
+        message: 'This encrypted item will be permanently removed from your device.',
+        confirmText: 'Delete Forever'
+      });
+      if (!confirmed) return;
+      try {
+        await VaultDB.deleteItem(id);
+        State.trash = State.trash.filter((item) => item.id !== id);
+        updateSectionCounts();
+        renderTrash();
+        showToast('Item permanently deleted');
+      } catch (error) {
+        showToast(error.message || 'Could not permanently delete item', 'error');
+      }
+    }
+
+    async function emptyTrash() {
+      if (State.trash.length === 0) return;
+      const confirmed = await customConfirm({
+        title: 'Empty Trash?',
+        message: `Permanently delete all ${State.trash.length} trashed items from this device?`,
+        confirmText: 'Empty Trash'
+      });
+      if (!confirmed) return;
+      try {
+        for (const item of State.trash) await VaultDB.deleteItem(item.id);
+        State.trash = [];
+        updateSectionCounts();
+        renderTrash();
+        showToast('Trash emptied');
+      } catch (error) {
+        showToast(error.message || 'Could not empty Trash', 'error');
+      }
+    }
+
+    function renderTrash() {
+      const list = document.getElementById('trash-list');
+      const empty = document.getElementById('trash-empty');
+      const emptyButton = document.getElementById('empty-trash-btn');
+      if (!list) return;
+      emptyButton.disabled = State.trash.length === 0;
+      emptyButton.classList.toggle('opacity-50', State.trash.length === 0);
+      if (State.trash.length === 0) {
+        list.innerHTML = '';
+        empty.classList.remove('hidden');
+        empty.classList.add('flex');
+        return;
+      }
+      empty.classList.add('hidden');
+      empty.classList.remove('flex');
+      list.innerHTML = State.trash
+        .slice()
+        .sort((a, b) => b.value.deletedAt - a.value.deletedAt)
+        .map((item) => {
+          const title = item.type === 'note' ? item.value.title : item.type === 'password' ? item.value.service : item.value.name;
+          const days = TrashManager.daysRemaining(item.value.deletedAt);
+          return `<article class="bg-surface border border-borderSubtle rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="min-w-0">
+              <h4 class="text-sm font-semibold text-ink truncate">${escapeHtml(title || 'Untitled item')}</h4>
+              <p class="text-xs text-inkMuted mt-1">${escapeHtml(item.type)} · ${days} day${days === 1 ? '' : 's'} until permanent deletion</p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" onclick="restoreTrashItem('${item.id}')" class="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-xs font-medium text-accent">Restore</button>
+              <button type="button" onclick="deleteTrashItemForever('${item.id}')" class="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-xs font-medium text-red-600">Delete Forever</button>
+            </div>
+          </article>`;
+        })
+        .join('');
     }
 
     // Secure Notes with Interactive Checklists & Markdown Preview
@@ -945,7 +1144,10 @@
               </div>
               <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 flex-wrap">${checkBadge}${tagsHtml}</div>
-                <span class="text-[11px] text-slate-400 shrink-0">${formatDate(note.updatedAt)}</span>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button type="button" onclick="event.stopPropagation();shareVaultItemViaQr('note','${note.id}')" class="text-[10px] font-medium text-accent hover:underline">Share via QR</button>
+                  <span class="text-[11px] text-slate-400">${formatDate(note.updatedAt)}</span>
+                </div>
               </div>
             </article>
           `;
@@ -1098,14 +1300,16 @@
     }
 
     async function deleteNoteById(id) {
-      const ok = await customConfirm({ title: 'Delete Secure Note?', message: 'This encrypted note will be permanently removed from your local device.' });
+      const ok = await customConfirm({ title: 'Move Secure Note to Trash?', message: 'You can restore this note for 30 days before it is permanently deleted.' });
       if (!ok) return;
-      await VaultDB.deleteItem(id);
-      State.notes = State.notes.filter((n) => n.id !== id);
-      closeNoteModal();
-      updateSectionCounts();
-      renderNotes();
-      showToast('Note deleted');
+      try {
+        await softDeleteVaultItem('note', id);
+        closeNoteModal();
+        renderNotes();
+        showToast('Note moved to Trash');
+      } catch (error) {
+        showToast(error.message || 'Could not move note to Trash', 'error');
+      }
     }
 
     // Passwords, Built-in TOTP 2FA Codes, Health Audit & CSV Import
@@ -1237,9 +1441,12 @@
                     <p class="text-xs text-inkMuted truncate mt-0.5">${escapeHtml(item.username)}</p>
                   </div>
                 </div>
-                <button type="button" onclick="openPasswordModal('${item.id}')" class="p-1.5 rounded-lg text-inkMuted hover:text-ink hover:bg-slate-100 transition" title="Edit Credential">
-                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487z"/></svg>
-                </button>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="event.stopPropagation();shareVaultItemViaQr('password','${item.id}')" class="px-2 py-1 rounded-lg text-[10px] font-medium text-accent hover:bg-indigo-50 transition">Share via QR</button>
+                  <button type="button" onclick="openPasswordModal('${item.id}')" class="p-1.5 rounded-lg text-inkMuted hover:text-ink hover:bg-slate-100 transition" title="Edit Credential">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487z"/></svg>
+                  </button>
+                </div>
               </div>
 
               <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-borderSubtle">
@@ -1406,14 +1613,16 @@
     }
 
     async function deletePasswordById(id) {
-      const ok = await customConfirm({ title: 'Delete Saved Login?', message: 'This credential will be permanently erased from your local device.' });
+      const ok = await customConfirm({ title: 'Move Login to Trash?', message: 'You can restore this credential for 30 days before it is permanently deleted.' });
       if (!ok) return;
-      await VaultDB.deleteItem(id);
-      State.passwords = State.passwords.filter((p) => p.id !== id);
-      closePasswordModal();
-      updateSectionCounts();
-      renderPasswords();
-      showToast('Credential deleted');
+      try {
+        await softDeleteVaultItem('password', id);
+        closePasswordModal();
+        renderPasswords();
+        showToast('Credential moved to Trash');
+      } catch (error) {
+        showToast(error.message || 'Could not move credential to Trash', 'error');
+      }
     }
 
     async function importPasswordsFromCSV(file) {
@@ -1661,6 +1870,7 @@
       for (const file of files) {
         try {
           const isPdf = file.type === 'application/pdf';
+          const fileAlbum = targetAlbum === 'PDFs' && !isPdf ? 'Personal' : targetAlbum;
           const { dataUrl, thumbUrl } = isPdf ? await readFileAsDataUrl(file) : await processImageForVault(file);
           const id = generateId();
           const photoObj = {
@@ -1668,7 +1878,7 @@
             name: file.name,
             size: file.size,
             mimeType: file.type,
-            album: targetAlbum,
+            album: fileAlbum,
             dataUrl,
             thumbUrl,
             createdAt: Date.now()
@@ -1676,7 +1886,9 @@
 
           const payload = await VaultCrypto.encryptObject(State.cryptoKey, photoObj);
           await VaultDB.putItem({ id, type: 'photo', updatedAt: photoObj.createdAt, payload });
-          State.photos.unshift(photoObj);
+          const summary = Object.assign({}, photoObj);
+          delete summary.dataUrl;
+          State.photos.unshift(summary);
         } catch (err) {
           console.error(err);
           showToast(`Failed to encrypt ${file.name}`, 'error');
@@ -1726,11 +1938,11 @@
       const grid = document.getElementById('photos-grid');
       const emptyEl = document.getElementById('photos-empty');
 
-      const albums = ['All', 'Personal', 'Documents & IDs', 'Receipts', 'PDFs'];
+      const albums = ['All', ...State.photoAlbums];
       albumBar.innerHTML = albums
         .map((alb) => {
           const active = alb === State.selectedAlbum;
-          return `<button type="button" onclick="selectPhotoAlbum('${escapeHtml(alb)}')" class="px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition ${
+          return `<button type="button" data-photo-album="${escapeHtml(alb)}" class="px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition ${
             active ? 'bg-ink text-white shadow-subtle' : 'bg-surface border border-borderSubtle text-inkMuted hover:text-ink'
           }">${escapeHtml(alb)}</button>`;
         })
@@ -1739,6 +1951,8 @@
       const batchBtn = document.getElementById('toggle-batch-select-btn');
       const batchExpBtn = document.getElementById('batch-export-btn');
       const batchDelBtn = document.getElementById('batch-delete-btn');
+      document.getElementById('toggle-photo-thumbnails-btn').textContent =
+        State.photoThumbnailsRevealed ? 'Hide Thumbnails' : 'Show Thumbnails';
       batchBtn.textContent = State.batchSelectMode ? 'Cancel Selection' : 'Select Multiple';
       const hasSel = State.batchSelectMode && State.selectedPhotoIds.size > 0;
       batchExpBtn.classList.toggle('hidden', !hasSel);
@@ -1774,16 +1988,25 @@
             ? `<div class="absolute top-2.5 right-2.5 z-10 w-6 h-6 rounded-full flex items-center justify-center border ${checked ? 'bg-accent border-accent text-white' : 'bg-white/80 border-slate-300 text-transparent'}">✓</div>`
             : '';
 
+          const albumOptions = State.photoAlbums
+            .filter((album) => album !== 'PDFs' || isPdf)
+            .map((album) => `<option value="${escapeHtml(album)}" ${album === (photo.album || 'Personal') ? 'selected' : ''}>${escapeHtml(album)}</option>`)
+            .join('');
           const mediaHtml = isPdf
             ? `<div class="w-full h-full flex flex-col items-center justify-center p-4 bg-slate-50 text-center">
                 <div class="w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center font-bold text-xs mb-2">PDF</div>
                 <p class="text-xs font-medium text-ink line-clamp-2">${escapeHtml(photo.name)}</p>
                 <p class="text-[10px] text-inkMuted mt-1">${formatBytes(photo.size)}</p>
               </div>`
-            : `<img src="${photo.thumbUrl || photo.dataUrl}" alt="${escapeHtml(photo.name)}" loading="lazy" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+            : `${photo.thumbUrl
+                ? `<img src="${photo.thumbUrl}" alt="${escapeHtml(photo.name)}" loading="lazy" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 ${State.photoThumbnailsRevealed ? '' : 'blur-xl'}" />`
+                : `<div class="w-full h-full flex items-center justify-center bg-slate-100 text-inkMuted"><span class="text-xs">Private photo</span></div>`}
+               ${State.photoThumbnailsRevealed ? '' : `<div class="absolute inset-0 flex items-center justify-center pointer-events-none"><span class="rounded-full bg-slate-950/45 p-2 text-white" aria-label="Thumbnail hidden"><svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M10.58 10.59a2 2 0 002.83 2.82M9.88 5.09A10.94 10.94 0 0112 4.88c4.64 0 8.58 3.01 9.96 7.18a1.01 1.01 0 010 .64 10.96 10.96 0 01-2.27 3.53M6.23 6.24a11.01 11.01 0 00-4.19 5.82 1.01 1.01 0 000 .64 10.99 10.99 0 0010.35 7.18c1.23 0 2.42-.2 3.52-.58"/></svg></span></div>`}
+               ${!State.batchSelectMode ? `<button type="button" onclick="event.stopPropagation();sharePhotoViaQr('${photo.id}')" class="absolute top-2 left-2 z-10 rounded-lg bg-white/90 px-2 py-1 text-[10px] font-medium text-ink shadow-subtle">Share QR</button>
+               <select aria-label="Move photo to album" onclick="event.stopPropagation()" onchange="event.stopPropagation();movePhotoToAlbum('${photo.id}',this.value).catch(error=>showToast(error.message || 'Could not move photo', 'error'))" class="absolute top-2 right-2 z-10 max-w-[46%] rounded-lg bg-white/90 px-1.5 py-1 text-[10px] text-ink shadow-subtle">${albumOptions}</select>` : ''}
                <div class="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-slate-950/75 via-slate-950/30 to-transparent opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                  <p class="text-[11px] font-medium text-white truncate">${escapeHtml(photo.name)}</p>
-                 <p class="text-[10px] text-slate-300">${escapeHtml(photo.album || 'Personal')} • ${formatBytes(photo.size)}</p>
+                 <p class="text-[10px] text-slate-300">${escapeHtml(photo.album || 'Personal')} · ${formatBytes(photo.size)}</p>
                </div>`;
 
           return `
@@ -1801,47 +2024,212 @@
       renderPhotos();
     }
 
+    function openAlbumManager() {
+      renderAlbumManager();
+      const modal = document.getElementById('album-manager-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeAlbumManager() {
+      const modal = document.getElementById('album-manager-modal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function renderAlbumManager() {
+      const list = document.getElementById('album-manager-list');
+      list.innerHTML = State.photoAlbums.map((album) => `
+        <div class="py-3 flex items-center justify-between gap-3">
+          <span class="text-sm text-ink truncate">${escapeHtml(album)}</span>
+          <div class="flex items-center gap-2 shrink-0">
+            ${album === 'Personal' ? '' : `<button type="button" data-album-action="rename" data-album="${escapeHtml(album)}" class="text-xs font-medium text-accent">Rename</button>
+            <button type="button" data-album-action="delete" data-album="${escapeHtml(album)}" class="text-xs font-medium text-red-600">Delete</button>`}
+          </div>
+        </div>`).join('');
+    }
+
+    async function createPhotoAlbum() {
+      try {
+        await setPhotoAlbums(PhotoAlbumManager.add(State.photoAlbums, document.getElementById('new-album-name-input').value));
+        document.getElementById('new-album-name-input').value = '';
+        renderAlbumManager();
+        renderPhotos();
+      } catch (error) {
+        showToast(error.message || 'Could not create album', 'error');
+      }
+    }
+
+    async function movePhotoToAlbum(photoId, album) {
+      if (!State.photoAlbums.includes(album)) {
+        throw new Error('Choose an existing album');
+      }
+      const record = await VaultDB.getItem(photoId);
+      if (!record || record.type !== 'photo') throw new Error('Photo no longer exists');
+      const value = await VaultCrypto.decryptObject(State.cryptoKey, record.payload);
+      value.album = album;
+      const payload = await VaultCrypto.encryptObject(State.cryptoKey, value);
+      await VaultDB.putItem(Object.assign({}, record, { payload }));
+      const summary = State.photos.find((photo) => photo.id === photoId);
+      if (summary) summary.album = album;
+      renderPhotos();
+    }
+
+    async function renamePhotoAlbum(oldName) {
+      const newName = window.prompt('Rename album', oldName);
+      if (newName === null) return;
+      try {
+        await setPhotoAlbums(PhotoAlbumManager.rename(State.photoAlbums, oldName, newName));
+        const photosToMove = State.photos.filter((photo) => (photo.album || 'Personal') === oldName);
+        for (const photo of photosToMove) await movePhotoToAlbum(photo.id, newName.trim());
+        if (State.selectedAlbum === oldName) State.selectedAlbum = newName.trim();
+        renderAlbumManager();
+        renderPhotos();
+      } catch (error) {
+        showToast(error.message || 'Could not rename album', 'error');
+      }
+    }
+
+    async function deletePhotoAlbum(name) {
+      const confirmed = await customConfirm({
+        title: `Delete "${name}" Album?`,
+        message: 'Photos in this album will be moved to Personal, not deleted.',
+        confirmText: 'Delete Album'
+      });
+      if (!confirmed) return;
+      try {
+        const photosToMove = State.photos.filter((photo) => (photo.album || 'Personal') === name);
+        for (const photo of photosToMove) await movePhotoToAlbum(photo.id, 'Personal');
+        await setPhotoAlbums(PhotoAlbumManager.remove(State.photoAlbums, name));
+        if (State.selectedAlbum === name) State.selectedAlbum = 'All';
+        renderAlbumManager();
+        renderPhotos();
+      } catch (error) {
+        showToast(error.message || 'Could not delete album', 'error');
+      }
+    }
+
+    async function sharePhotoViaQr(photoId) {
+      try {
+        const record = await VaultDB.getItem(photoId);
+        if (!record || record.type !== 'photo') throw new Error('Photo no longer exists');
+        const photo = await VaultCrypto.decryptObject(State.cryptoKey, record.payload);
+        await QrTransfer.share('photo', photo);
+      } catch (error) {
+        showToast(error.message || 'Could not share photo', 'error');
+      }
+    }
+
+    async function shareVaultItemViaQr(type, id) {
+      const collection = type === 'note' ? State.notes : State.passwords;
+      const item = collection.find((entry) => entry.id === id);
+      if (item) await QrTransfer.share(type, item);
+    }
+
+    async function saveImportedTransferItem(type, source) {
+      if (!State.cryptoKey) throw new Error('Unlock this vault before saving a transfer');
+      const id = generateId();
+      const now = Date.now();
+      let value;
+      if (type === 'note') {
+        value = Object.assign({}, source, { id, createdAt: now, updatedAt: now });
+        delete value.deletedAt;
+      } else if (type === 'password') {
+        value = Object.assign({}, source, { id, updatedAt: now });
+        delete value.deletedAt;
+      } else if (type === 'photo' && source.mimeType !== 'application/pdf') {
+        const blob = await (await fetch(source.dataUrl)).blob();
+        const file = new File([blob], source.name || 'transferred-photo', { type: blob.type || source.mimeType });
+        const processed = await processImageForVault(file);
+        value = Object.assign({}, source, {
+          id,
+          dataUrl: processed.dataUrl,
+          thumbUrl: processed.thumbUrl,
+          size: blob.size,
+          album: State.selectedAlbum === 'All' ? 'Personal' : State.selectedAlbum,
+          createdAt: now
+        });
+        delete value.deletedAt;
+      } else {
+        throw new Error('Unsupported or invalid transferred item');
+      }
+
+      const payload = await VaultCrypto.encryptObject(State.cryptoKey, value);
+      await VaultDB.putItem({ id, type, updatedAt: now, payload });
+      if (type === 'note') State.notes.unshift(value);
+      else if (type === 'password') State.passwords.unshift(value);
+      else {
+        const summary = Object.assign({}, value);
+        delete summary.dataUrl;
+        State.photos.unshift(summary);
+      }
+      updateSectionCounts();
+      if (State.activeTab === 'notes') renderNotes();
+      else if (State.activeTab === 'passwords') renderPasswords();
+      else if (State.activeTab === 'photos') renderPhotos();
+    }
+
     function handlePhotoTileClick(id) {
       if (State.batchSelectMode) {
         if (State.selectedPhotoIds.has(id)) State.selectedPhotoIds.delete(id);
         else State.selectedPhotoIds.add(id);
         renderPhotos();
       } else {
-        openLightbox(id);
+        openLightbox(id).catch((error) => showToast(error.message || 'Could not open private file', 'error'));
       }
     }
 
     async function batchExportSelectedPhotos() {
       const selected = State.photos.filter((p) => State.selectedPhotoIds.has(p.id));
-      for (const item of selected) {
-        const a = document.createElement('a');
-        a.href = item.dataUrl;
-        a.download = item.name || 'cipherpad-file';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+      try {
+        for (const item of selected) {
+          const record = await VaultDB.getItem(item.id);
+          if (!record) continue;
+          const value = await VaultCrypto.decryptObject(State.cryptoKey, record.payload);
+          const url = URL.createObjectURL(await (await fetch(value.dataUrl)).blob());
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = item.name || 'cipherpad-file';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+        showToast(`Exported ${selected.length} file${selected.length > 1 ? 's' : ''}`, 'success');
+      } catch (error) {
+        showToast(error.message || 'Could not export selected files', 'error');
       }
-      showToast(`Exported ${selected.length} file${selected.length > 1 ? 's' : ''}`, 'success');
     }
 
     async function batchDeleteSelectedPhotos() {
       const count = State.selectedPhotoIds.size;
       if (!count) return;
-      const ok = await customConfirm({ title: `Delete ${count} Selected Files?`, message: 'These encrypted files will be permanently erased from your vault.' });
+      const ok = await customConfirm({ title: `Move ${count} Files to Trash?`, message: 'You can restore these files for 30 days before they are permanently deleted.' });
       if (!ok) return;
 
-      for (const id of State.selectedPhotoIds) await VaultDB.deleteItem(id);
-      State.photos = State.photos.filter((p) => !State.selectedPhotoIds.has(p.id));
-      State.selectedPhotoIds.clear();
-      State.batchSelectMode = false;
-      updateSectionCounts();
-      renderPhotos();
-      showToast(`Deleted ${count} files`);
+      try {
+        for (const id of State.selectedPhotoIds) await softDeleteVaultItem('photo', id);
+        State.selectedPhotoIds.clear();
+        State.batchSelectMode = false;
+        updateSectionCounts();
+        renderPhotos();
+        showToast(`${count} file${count === 1 ? '' : 's'} moved to Trash`);
+      } catch (error) {
+        showToast(error.message || 'Could not move selected files to Trash', 'error');
+      }
     }
 
-    function openLightbox(photoId) {
+    async function openLightbox(photoId) {
       const photo = State.photos.find((p) => p.id === photoId);
-      if (!photo) return;
+      if (!photo || !State.cryptoKey) return;
+      closeLightbox();
+      const key = State.cryptoKey;
+      const record = await VaultDB.getItem(photoId);
+      if (!record || State.cryptoKey !== key) return;
+      const value = await VaultCrypto.decryptObject(key, record.payload);
+      if (State.cryptoKey !== key) return;
+      const blob = await (await fetch(value.dataUrl)).blob();
+      State.activePhotoObjectUrl = URL.createObjectURL(blob);
       State.activeLightboxPhotoId = photoId;
       State.lightboxZoomed = false;
 
@@ -1857,13 +2245,13 @@
         img.classList.add('hidden');
         zoomBtn.classList.add('hidden');
         pdfFrame.classList.remove('hidden');
-        pdfFrame.src = photo.dataUrl;
+        pdfFrame.src = State.activePhotoObjectUrl;
       } else {
         pdfFrame.classList.add('hidden');
         pdfFrame.src = '';
         img.classList.remove('hidden');
         zoomBtn.classList.remove('hidden');
-        img.src = photo.dataUrl;
+        img.src = State.activePhotoObjectUrl;
         img.style.transform = 'scale(1)';
       }
 
@@ -1877,6 +2265,8 @@
       lb.classList.remove('flex');
       document.getElementById('lightbox-img').src = '';
       document.getElementById('lightbox-pdf').src = '';
+      if (State.activePhotoObjectUrl) URL.revokeObjectURL(State.activePhotoObjectUrl);
+      State.activePhotoObjectUrl = null;
       State.activeLightboxPhotoId = null;
     }
 
@@ -1886,28 +2276,35 @@
       img.style.transform = State.lightboxZoomed ? 'scale(1.75)' : 'scale(1)';
     }
 
-    function downloadActivePhoto() {
+    async function downloadActivePhoto() {
       const photo = State.photos.find((p) => p.id === State.activeLightboxPhotoId);
       if (!photo) return;
+      const record = await VaultDB.getItem(photo.id);
+      if (!record) return;
+      const value = await VaultCrypto.decryptObject(State.cryptoKey, record.payload);
+      const url = URL.createObjectURL(await (await fetch(value.dataUrl)).blob());
       const a = document.createElement('a');
-      a.href = photo.dataUrl;
+      a.href = url;
       a.download = photo.name || 'cipherpad-file';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     async function deleteActivePhoto() {
       const id = State.activeLightboxPhotoId;
       if (!id) return;
-      const ok = await customConfirm({ title: 'Delete Private File?', message: 'This encrypted file will be permanently erased from your vault.' });
+      const ok = await customConfirm({ title: 'Move Private File to Trash?', message: 'You can restore this file for 30 days before it is permanently deleted.' });
       if (!ok) return;
-      await VaultDB.deleteItem(id);
-      State.photos = State.photos.filter((p) => p.id !== id);
-      closeLightbox();
-      updateSectionCounts();
-      renderPhotos();
-      showToast('File permanently deleted');
+      try {
+        await softDeleteVaultItem('photo', id);
+        closeLightbox();
+        renderPhotos();
+        showToast('File moved to Trash');
+      } catch (error) {
+        showToast(error.message || 'Could not move file to Trash', 'error');
+      }
     }
 
     // Storage Quota, Backup Export/Restore & Hardened Reset
@@ -2035,7 +2432,13 @@
       State.passwords = [];
       State.cards = [];
       State.photos = [];
+      State.trash = [];
+      State.photoAlbums = PhotoAlbumManager.defaults.slice();
 
+      closeLightbox();
+      closeAlbumManager();
+      QrTransfer.stopSend();
+      QrTransfer.closeReceive();
       closeHardenedResetModal();
       closeSettingsModal();
       document.getElementById('app-shell').classList.add('hidden');
@@ -2093,6 +2496,12 @@
 
     // Event Wiring
     window.addEventListener('DOMContentLoaded', async () => {
+      QrTransfer.configure({
+        state: State,
+        crypto: VaultCrypto,
+        toast: showToast,
+        saveImported: saveImportedTransferItem
+      });
       await VaultDB.init();
       await initAuthScreen();
 
@@ -2159,6 +2568,8 @@
       document.querySelectorAll('.nav-item, .mobile-nav-item').forEach((btn) => {
         btn.addEventListener('click', () => switchTab(btn.dataset.tab));
       });
+      document.getElementById('empty-trash-btn').addEventListener('click', emptyTrash);
+      document.getElementById('scan-qr-transfer-btn').addEventListener('click', QrTransfer.startReceive);
 
       document.getElementById('primary-add-btn').addEventListener('click', () => {
         if (State.activeTab === 'notes') openNoteModal();
@@ -2224,6 +2635,7 @@
         else if (State.activeTab === 'passwords') renderPasswords();
         else if (State.activeTab === 'cards') renderCards();
         else if (State.activeTab === 'photos') renderPhotos();
+        else if (State.activeTab === 'trash') renderTrash();
       };
       document.getElementById('global-search-input').addEventListener('input', handleSearchInput);
       document.getElementById('mobile-search-input').addEventListener('input', handleSearchInput);
@@ -2270,6 +2682,26 @@
       });
       document.getElementById('batch-export-btn').addEventListener('click', batchExportSelectedPhotos);
       document.getElementById('batch-delete-btn').addEventListener('click', batchDeleteSelectedPhotos);
+      document.getElementById('photos-album-bar').addEventListener('click', (e) => {
+        const button = e.target.closest('[data-photo-album]');
+        if (button) selectPhotoAlbum(button.dataset.photoAlbum);
+      });
+      document.getElementById('manage-albums-btn').addEventListener('click', openAlbumManager);
+      document.getElementById('close-album-manager-btn').addEventListener('click', closeAlbumManager);
+      document.getElementById('create-album-btn').addEventListener('click', createPhotoAlbum);
+      document.getElementById('new-album-name-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') createPhotoAlbum();
+      });
+      document.getElementById('album-manager-list').addEventListener('click', (e) => {
+        const button = e.target.closest('[data-album-action]');
+        if (!button) return;
+        if (button.dataset.albumAction === 'rename') renamePhotoAlbum(button.dataset.album);
+        else if (button.dataset.albumAction === 'delete') deletePhotoAlbum(button.dataset.album);
+      });
+      document.getElementById('toggle-photo-thumbnails-btn').addEventListener('click', () => {
+        State.photoThumbnailsRevealed = !State.photoThumbnailsRevealed;
+        renderPhotos();
+      });
 
       const photoInput = document.getElementById('photo-upload-input');
       const dropzone = document.getElementById('photo-dropzone');
@@ -2285,7 +2717,9 @@
 
       document.getElementById('lightbox-zoom-btn').addEventListener('click', toggleLightboxZoom);
       document.getElementById('lightbox-stage').addEventListener('click', (e) => { if (e.target.id === 'lightbox-img') toggleLightboxZoom(); });
-      document.getElementById('lightbox-download-btn').addEventListener('click', downloadActivePhoto);
+      document.getElementById('lightbox-download-btn').addEventListener('click', () => {
+        downloadActivePhoto().catch((error) => showToast(error.message || 'Could not download file', 'error'));
+      });
       document.getElementById('lightbox-delete-btn').addEventListener('click', deleteActivePhoto);
 
       document.getElementById('install-pwa-btn').addEventListener('click', async () => {

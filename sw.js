@@ -1,17 +1,27 @@
-const CACHE_NAME = 'cipherpad-offline-v2';
-const ASSETS = [
+const CACHE_NAME = 'cipherpad-offline-v6';
+const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './style.css',
   './tailwind.config.js',
+  './trash.js',
+  './photoAlbums.js',
+  './qrTransfer.js',
   './script.js',
-  'https://cdn.tailwindcss.com'
+];
+const OPTIONAL_ASSETS = [
+  'https://cdn.tailwindcss.com',
+  'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js',
+  'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).catch(() => {})
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cache.addAll(CORE_ASSETS);
+      await Promise.all(OPTIONAL_ASSETS.map((asset) => cache.add(asset).catch(() => null)));
+    })
   );
   self.skipWaiting();
 });
