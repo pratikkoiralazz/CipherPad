@@ -11,7 +11,7 @@
 - **Password Manager & Generator:** Store categorized logins with show/hide masking, one-click username/password copy, live strength meter, and a customizable strong password generator.
 - **Private Photo Vault:** Drag-and-drop or batch import photos into encrypted `IndexedDB` storage with thumbnail previews, a zoomable fullscreen lightbox, and one-click export.
 - **Encrypted Trash:** Deleted notes, passwords, and photos remain encrypted for 30 days, can be restored, and are purged after the retention period when the vault unlocks.
-- **Air-Gapped QR Transfer:** Share encrypted notes, passwords, and compressed photos as a static or animated QR sequence, then scan and decrypt them locally on another device. QR generation and camera scanning libraries are cached by the PWA service worker after they have been fetched once.
+- **Air-Gapped QR Transfer:** Share encrypted notes and passwords in at most 10 QR frames; compressed photos may use more frames. Scan and decrypt transfers locally on another device. QR generation and camera scanning libraries are cached by the PWA service worker after they have been fetched once.
 - **Photo Albums & Privacy:** Create, rename, delete, and filter encrypted photo albums; move existing files between albums; keep photo thumbnails blurred until explicitly revealed. Full-resolution files are loaded into temporary object URLs for the lightbox and revoked when it closes or the vault locks.
 - **Portable Encrypted Backups:** Export and restore your entire encrypted vault via `.json` backup files.
 - **Responsive Progressive Web App (PWA):** Mobile-first responsive layout with custom SVG favicon and standalone home-screen installation support on iOS, Android, and desktop.

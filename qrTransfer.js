@@ -1,5 +1,6 @@
 (function () {
-  const CHUNK_SIZE = 450;
+  const CHUNK_SIZE = 2000;
+  const MAX_TEXT_FRAMES = 10;
   const SPEEDS = { slow: 333, normal: 167, fast: 83 };
   let deps = null;
   let animationTimer = null;
@@ -40,10 +41,11 @@
     const target = byId('qr-send-code');
     target.replaceChildren();
     if (!window.QRCode) throw new Error('QR generator is unavailable. Reconnect once to cache the offline library.');
+    const size = Math.min(384, Math.max(200, window.innerWidth - 72));
     new QRCode(target, {
       text,
-      width: 256,
-      height: 256,
+      width: size,
+      height: size,
       correctLevel: QRCode.CorrectLevel.M
     });
   }
@@ -125,6 +127,12 @@
       };
       const serialized = JSON.stringify(payload);
       const size = new TextEncoder().encode(serialized).length;
+      const encoded = size > 800 ? encodeText(serialized) : '';
+      const total = encoded ? Math.ceil(encoded.length / CHUNK_SIZE) : 0;
+      if (type !== 'photo' && total > MAX_TEXT_FRAMES) {
+        throw new Error(`This ${type} is too large for the 10-frame limit. Shorten it and try again.`);
+      }
+
       byId('qr-send-meta').textContent = `${payload.title} · ${size.toLocaleString()} bytes`;
       byId('qr-send-meta').dataset.size = `${size.toLocaleString()} bytes`;
       byId('qr-animation-controls').classList.add('hidden');
@@ -138,8 +146,6 @@
         return;
       }
 
-      const encoded = encodeText(serialized);
-      const total = Math.ceil(encoded.length / CHUNK_SIZE);
       animationFrames = [];
       for (let index = 0; index < total; index++) {
         animationFrames.push(`${index + 1}/${total}|${encoded.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE)}`);
