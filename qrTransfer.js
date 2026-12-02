@@ -1,7 +1,7 @@
 (function () {
   const MAX_CIPHERTEXT_BASE64_BYTES = 2200;
   const MAX_QR_PAYLOAD_BYTES = 2900;
-  const PHOTO_MAX_DIMENSIONS = [280, 240, 200];
+  const PHOTO_MAX_DIMENSIONS = [280, 240, 200, 160, 128, 96, 72, 48, 32, 24, 16];
   let deps = null;
   let pendingShare = null;
   let shareGeneration = 0;
@@ -144,7 +144,9 @@
 
       const payload = await createPayload('photo', photo, transferItem, encrypted, salt);
       const encoded = serializedPayload(payload);
-      if (encoded.size <= MAX_QR_PAYLOAD_BYTES) return encoded;
+      if (encoded.size <= MAX_QR_PAYLOAD_BYTES) {
+        return Object.assign(encoded, { photoWidth: width, photoHeight: height, mimeType });
+      }
     }
 
     throw new Error('This photo is still too large for one QR code after compression. Try a simpler or smaller photo.');
@@ -192,7 +194,8 @@
 
       renderQr(encoded.serialized);
       byId('qr-send-meta').textContent = `${getItemTitle(type, item)} · ${encoded.size.toLocaleString()} bytes`;
-      status.textContent = `Single static QR · ${encoded.size.toLocaleString()} bytes`;
+      const photoDetails = type === 'photo' ? ` · ${encoded.photoWidth}×${encoded.photoHeight} ${encoded.mimeType}` : '';
+      status.textContent = `Single static QR · ${encoded.size.toLocaleString()} bytes${photoDetails}`;
       button.textContent = 'Regenerate QR';
     } catch (error) {
       if (generation !== shareGeneration) return;

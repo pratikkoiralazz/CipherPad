@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cipherpad-offline-v8';
+const CACHE_NAME = 'cipherpad-offline-v9';
 const CORE_ASSETS = [
   './',
   './index.html',
